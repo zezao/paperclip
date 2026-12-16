@@ -306,6 +306,7 @@ export async function prepareManagedAiRuntime(
     input.binding.provider !== "anthropic";
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
+  let releasePaperclipAiProbe: (() => void) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
@@ -388,8 +389,11 @@ export async function prepareManagedAiRuntime(
           responsibleUserId: input.responsibleUserId,
           bindingMode: selection.attribution.mode,
           model: typeof input.config.model === "string" ? input.config.model : undefined,
+          allowUninstalledPersonal: input.allowUninstalledPersonal,
+          allowUninstalledShared: input.allowUninstalledShared,
         })
       : undefined;
+    releasePaperclipAiProbe = preparedPaperclipAi?.release;
     const { value, freshness } = await (async () => {
       if (preparedPaperclipAi) {
         return { value: preparedPaperclipAi.token, freshness: undefined };
@@ -546,6 +550,7 @@ export async function prepareManagedAiRuntime(
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
+      releasePaperclipAiProbe?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
       releaseCredentialHome?.();
@@ -740,6 +745,7 @@ export async function prepareManagedAiRuntime(
       cleanup: cleanupRuntime,
     };
   } catch (error) {
+    releasePaperclipAiProbe?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
     throw error;

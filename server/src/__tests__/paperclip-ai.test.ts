@@ -413,10 +413,11 @@ describe("Paperclip AI controller and two-hop proxy", () => {
       env: envObj,
       now: () => clockMs,
       proxyTokenTtlSeconds: 60,
-      revalidateAccess: async (_db, token) => {
+      revalidateAccess: async (_db, token, probeAllowance) => {
         expect(token.responsibleUserId).toBe("user-alice");
         expect(token.bindingMode).toBe("shared");
         if (accessMode === "uninstalled") {
+          if (probeAllowance?.allowUninstalledShared) return;
           throw forbidden("This connection is not permitted for this agent");
         }
         if (accessMode === "billing_blocked") {
@@ -473,7 +474,7 @@ describe("Paperclip AI controller and two-hop proxy", () => {
       expect(ok.status).toBe(200);
       expect(cloudCompletionCalls).toBe(1);
 
-      // 2. Uninstalled agent immediately blocked even while token is unexpired
+      // 2. Uninstalled agent immediately blocked for normal run tokens even while unexpired
       accessMode = "uninstalled";
       const uninstalled = await fetch(`${proxyServer.baseUrl}/api/internal/paperclip-ai/v1/chat/completions`, {
         method: "POST",
@@ -482,6 +483,34 @@ describe("Paperclip AI controller and two-hop proxy", () => {
       });
       expect(uninstalled.status).toBe(403);
       expect(cloudCompletionCalls).toBe(1);
+
+      // 2b. Draft connection probe with allowUninstalledShared works until released
+      const draftProbe = await controller.prepareRuntime(dynamicDb, {
+        companyId: "cmp-1",
+        agentId: "agt-1",
+        connectionId: "conn-1",
+        grantId: "grant-1",
+        responsibleUserId: "user-alice",
+        bindingMode: "shared",
+        allowUninstalledShared: true,
+      });
+      const probeOk = await fetch(`${proxyServer.baseUrl}/api/internal/paperclip-ai/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${draftProbe.token}` },
+        body: JSON.stringify({ model: "balanced", messages: [] }),
+      });
+      expect(probeOk.status).toBe(200);
+      expect(cloudCompletionCalls).toBe(2);
+
+      // Releasing the probe immediately revokes the uninstalled allowance
+      draftProbe.release();
+      const probeAfterRelease = await fetch(`${proxyServer.baseUrl}/api/internal/paperclip-ai/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${draftProbe.token}` },
+        body: JSON.stringify({ model: "balanced", messages: [] }),
+      });
+      expect(probeAfterRelease.status).toBe(403);
+      expect(cloudCompletionCalls).toBe(2);
 
       // 3. Subscription-only billing policy blocks with 403
       accessMode = "billing_blocked";
@@ -493,7 +522,7 @@ describe("Paperclip AI controller and two-hop proxy", () => {
       expect(billingBlocked.status).toBe(403);
       const billingJson = (await billingBlocked.json()) as { error: { code: string } };
       expect(billingJson.error.code).toBe(AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE);
-      expect(cloudCompletionCalls).toBe(1);
+      expect(cloudCompletionCalls).toBe(2);
 
       // 4. Feature flag disabled fails closed with 403
       accessMode = "allow";
@@ -506,7 +535,7 @@ describe("Paperclip AI controller and two-hop proxy", () => {
         body: JSON.stringify({ model: "balanced", messages: [] }),
       });
       expect(disabledRes.status).toBe(403);
-      expect(cloudCompletionCalls).toBe(1);
+      expect(cloudCompletionCalls).toBe(2);
 
       // 5. Advancing clock past 60s TTL rejects token with 401
       featureEnabled = true;
@@ -519,7 +548,7 @@ describe("Paperclip AI controller and two-hop proxy", () => {
         body: JSON.stringify({ model: "balanced", messages: [] }),
       });
       expect(expired.status).toBe(401);
-      expect(cloudCompletionCalls).toBe(1);
+      expect(cloudCompletionCalls).toBe(2);
     } finally {
       await proxyServer.close();
       cloudServer.closeAllConnections();

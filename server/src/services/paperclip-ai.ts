@@ -26,6 +26,7 @@ const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const SIGNED_TOKEN_PREFIX = "pcai_v1.";
 const DEFAULT_PROXY_TOKEN_TTL_SECONDS = 3_600;
 const MAX_PROXY_TOKEN_TTL_SECONDS = 7_200;
+const PROBE_PROXY_TOKEN_TTL_SECONDS = 120;
 const PROXY_TOKEN_CLOCK_SKEW_SECONDS = 60;
 const DISALLOWED_GATEWAY_OVERRIDE_FIELDS = ["models", "route", "plugins", "transforms"] as const;
 
@@ -61,6 +62,8 @@ export interface PreparedPaperclipAiRuntime {
   logicalModel: string;
   routedModel: string;
   secretValues: string[];
+  /** Revokes any short-lived probe allowance tied to this prepared runtime. */
+  release: () => void;
 }
 
 export interface PaperclipAiControllerOptions {
@@ -70,7 +73,11 @@ export interface PaperclipAiControllerOptions {
   /** Short-lived proxy token lifetime in seconds (default 3600, capped at 7200). */
   proxyTokenTtlSeconds?: number;
   /** Optional hook for tests to supply custom DB access revalidation. */
-  revalidateAccess?: (db: Db, token: SignedPaperclipAiProxyToken) => Promise<void>;
+  revalidateAccess?: (
+    db: Db,
+    token: SignedPaperclipAiProxyToken,
+    probeAllowance?: { allowUninstalledPersonal: boolean; allowUninstalledShared: boolean },
+  ) => Promise<void>;
 }
 
 function stripPaperclipModelPrefix(raw: string): string {
@@ -172,6 +179,19 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
 
   let cached: CachedConfig | null = null;
   let inflightFetch: Promise<PaperclipAiConfig> | null = null;
+  const activeProbeAllowances = new Map<
+    string,
+    { allowUninstalledPersonal: boolean; allowUninstalledShared: boolean; expiresAtMs: number }
+  >();
+
+  function pruneExpiredProbeAllowances(): void {
+    const currentMs = now();
+    for (const [jti, entry] of activeProbeAllowances) {
+      if (entry.expiresAtMs <= currentMs) {
+        activeProbeAllowances.delete(jti);
+      }
+    }
+  }
 
   if (env === process.env) {
     onCloudRuntimeIdentityChange(() => {
@@ -187,9 +207,11 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
     allowedModel: string;
     responsibleUserId: string | null;
     bindingMode: AiConnectionBinding["mode"];
-  }): string {
+    ttlSeconds?: number;
+  }): { token: string; jti: string; expiresAtMs: number } {
+    const ttl = Math.min(input.ttlSeconds ?? proxyTokenTtlSeconds, MAX_PROXY_TOKEN_TTL_SECONDS);
     const issuedAtSec = Math.floor(now() / 1000);
-    const expiresAtSec = issuedAtSec + proxyTokenTtlSeconds;
+    const expiresAtSec = issuedAtSec + ttl;
     const jti = randomBytes(12).toString("base64url");
     const payloadB64 = Buffer.from(
       JSON.stringify({
@@ -207,7 +229,11 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       "utf8",
     ).toString("base64url");
     const sigB64 = createHmac("sha256", signingKey).update(payloadB64).digest("base64url");
-    return `${SIGNED_TOKEN_PREFIX}${payloadB64}.${sigB64}`;
+    return {
+      token: `${SIGNED_TOKEN_PREFIX}${payloadB64}.${sigB64}`,
+      jti,
+      expiresAtMs: expiresAtSec * 1000,
+    };
   }
 
   function verifyProxyToken(presented: string): SignedPaperclipAiProxyToken | null {
@@ -281,7 +307,11 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
     }
   }
 
-  async function defaultRevalidateAccess(db: Db, tokenRecord: SignedPaperclipAiProxyToken): Promise<void> {
+  async function defaultRevalidateAccess(
+    db: Db,
+    tokenRecord: SignedPaperclipAiProxyToken,
+    probeAllowance?: { allowUninstalledPersonal: boolean; allowUninstalledShared: boolean },
+  ): Promise<void> {
     const [agentRow] = await db
       .select({ id: agents.id })
       .from(agents)
@@ -320,6 +350,8 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       agentId: tokenRecord.agentId,
       adapterType: "opencode_local",
       model: `paperclip/${tokenRecord.allowedModel}`,
+      ...(probeAllowance?.allowUninstalledPersonal ? { allowUninstalledPersonal: true } : {}),
+      ...(probeAllowance?.allowUninstalledShared ? { allowUninstalledShared: true } : {}),
       binding,
     });
 
@@ -464,6 +496,8 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       responsibleUserId: string | null;
       bindingMode: AiConnectionBinding["mode"];
       model?: string;
+      allowUninstalledPersonal?: boolean;
+      allowUninstalledShared?: boolean;
     },
   ): Promise<PreparedPaperclipAiRuntime> {
     const config = await getConfig(db);
@@ -488,9 +522,11 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       );
     }
 
+    const isUninstalledProbe =
+      input.allowUninstalledPersonal === true || input.allowUninstalledShared === true;
     const serverOrigin = (env.PAPERCLIP_API_URL?.trim() || "http://127.0.0.1:3100").replace(/\/+$/, "");
     const proxyUrl = `${serverOrigin}/api/internal/paperclip-ai/v1`;
-    const token = signProxyToken({
+    const signed = signProxyToken({
       companyId: input.companyId,
       agentId: input.agentId,
       connectionId: input.connectionId,
@@ -498,14 +534,29 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       allowedModel: requestedLogical,
       responsibleUserId: input.responsibleUserId,
       bindingMode: input.bindingMode,
+      ...(isUninstalledProbe
+        ? { ttlSeconds: Math.min(proxyTokenTtlSeconds, PROBE_PROXY_TOKEN_TTL_SECONDS) }
+        : {}),
     });
+
+    if (isUninstalledProbe) {
+      pruneExpiredProbeAllowances();
+      activeProbeAllowances.set(signed.jti, {
+        allowUninstalledPersonal: input.allowUninstalledPersonal === true,
+        allowUninstalledShared: input.allowUninstalledShared === true,
+        expiresAtMs: signed.expiresAtMs,
+      });
+    }
 
     return {
       proxyUrl,
-      token,
+      token: signed.token,
       logicalModel: requestedLogical,
       routedModel: `paperclip/${requestedLogical}`,
-      secretValues: [token],
+      secretValues: [signed.token],
+      release: () => {
+        activeProbeAllowances.delete(signed.jti);
+      },
     };
   }
 
@@ -540,7 +591,18 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       }
 
       try {
-        await revalidateAccess(db, tokenRecord);
+        pruneExpiredProbeAllowances();
+        const probeAllowance = activeProbeAllowances.get(tokenRecord.jti);
+        await revalidateAccess(
+          db,
+          tokenRecord,
+          probeAllowance
+            ? {
+                allowUninstalledPersonal: probeAllowance.allowUninstalledPersonal,
+                allowUninstalledShared: probeAllowance.allowUninstalledShared,
+              }
+            : undefined,
+        );
       } catch (err) {
         if (err instanceof HttpError) {
           const code = (err.details as { code?: unknown } | undefined)?.code;
@@ -737,6 +799,7 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
     _resetForTests: () => {
       cached = null;
       inflightFetch = null;
+      activeProbeAllowances.clear();
     },
   };
 }
