@@ -26,7 +26,9 @@ const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const SIGNED_TOKEN_PREFIX = "pcai_v1.";
 const DEFAULT_PROXY_TOKEN_TTL_SECONDS = 3_600;
 const MAX_PROXY_TOKEN_TTL_SECONDS = 7_200;
-const PROBE_PROXY_TOKEN_TTL_SECONDS = 120;
+// 10 minutes covers cold-sandbox installer setup (up to 240s) + environment probe;
+// the allowance is revoked immediately via `release()` as soon as cleanup runs.
+const PROBE_PROXY_TOKEN_TTL_SECONDS = 600;
 const PROXY_TOKEN_CLOCK_SKEW_SECONDS = 60;
 const DISALLOWED_GATEWAY_OVERRIDE_FIELDS = ["models", "route", "plugins", "transforms"] as const;
 
