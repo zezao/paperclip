@@ -13,7 +13,7 @@ import {
   type MigrateCloudTrialAgentsResult,
   type MigratedCloudTrialAgentSummary,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { logActivity } from "./activity-log.js";
@@ -21,6 +21,7 @@ import { createAgentLifecycle } from "./agent-lifecycle.js";
 import { connectionManagementService } from "./connection-management.js";
 import { heartbeatService } from "./heartbeat.js";
 import { publishLiveEvent } from "./live-events.js";
+import { getDefaultPaperclipAiController, type PaperclipAiConfig } from "./paperclip-ai.js";
 import { toolAccessService } from "./tool-access.js";
 import { trackCloudPostHogEvent } from "../telemetry.js";
 import { readJsonRecord, type CloudTrialKeyStore } from "./cloud-trial-key-store.js";
@@ -30,6 +31,32 @@ import {
   findHeldTrialIssuesFromDb,
   findLatestExhaustedTrialRun,
 } from "./cloud-trial-status.js";
+
+export function resolvePaperclipMigrationModel(
+  paperclipConfig: PaperclipAiConfig,
+  overrideModel?: string,
+  configuredModel?: string,
+): string {
+  if (!paperclipConfig.enabled || !paperclipConfig.defaultModel) {
+    throw unprocessable("Paperclip AI is not enabled on this workspace.");
+  }
+  const rawCandidate =
+    overrideModel?.trim() ||
+    configuredModel?.trim() ||
+    paperclipConfig.defaultModel;
+  const logicalCandidate = rawCandidate.startsWith("paperclip/")
+    ? rawCandidate.slice("paperclip/".length).trim()
+    : rawCandidate;
+  if (paperclipConfig.models.some((entry) => entry.id === logicalCandidate)) {
+    return `paperclip/${logicalCandidate}`;
+  }
+  if (overrideModel?.trim()) {
+    throw unprocessable(
+      `Model "${overrideModel}" is not available in the Paperclip AI catalog.`,
+    );
+  }
+  return `paperclip/${paperclipConfig.defaultModel}`;
+}
 
 export interface CloudTrialMigrationActor {
   userId: string;
@@ -167,11 +194,22 @@ export async function migrateCloudTrialAgents(
     }
   }
 
+  const configuredTargets = keyStore.configuredMigrationTargets();
+  let effectiveOverrideModel = input.model;
+  if (input.provider === "paperclip") {
+    const paperclipConfig = await getDefaultPaperclipAiController().getConfig(db);
+    effectiveOverrideModel = resolvePaperclipMigrationModel(
+      paperclipConfig,
+      input.model,
+      configuredTargets.paperclip?.model,
+    );
+  }
+
   const targetSpec = defaultMigrationTargetForProvider(
     input.provider,
     input.method,
-    input.model,
-    keyStore.configuredMigrationTargets(),
+    effectiveOverrideModel,
+    configuredTargets,
   );
   const binding = {
     provider: input.provider,

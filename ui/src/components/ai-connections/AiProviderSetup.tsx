@@ -371,17 +371,23 @@ export function AiProviderSetup({
         >
           {providerGrid && provider && <AccountProviderTiles source={{ id: provider, label, icon: provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider)} logoUrl={provider === "paperclip" ? "/favicon.svg" : undefined} /> }} mode={provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
           {isPaperclipManaged && (
-            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-4 text-sm">
-              <p className="font-medium">Managed by Paperclip Cloud</p>
-              <p className="text-xs text-muted-foreground">
-                No API key or card needed. Shared by this company and routed through Paperclip Cloud’s configured provider catalog.
-              </p>
-              {paperclipAi?.models && paperclipAi.models.length > 0 && (
+            paperclipAi?.enabled ? (
+              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-4 text-sm">
+                <p className="font-medium">Managed by Paperclip Cloud</p>
                 <p className="text-xs text-muted-foreground">
-                  Available models: {paperclipAi.models.map((m) => m.label).join(", ")}
+                  No API key or card needed. Shared by this company and routed through Paperclip Cloud’s configured provider catalog.
                 </p>
-              )}
-            </div>
+                {paperclipAi.models.length > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Available models: {paperclipAi.models.map((m) => m.label).join(", ")}
+                  </p>
+                )}
+              </div>
+            ) : !accounts.isPending ? (
+              <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive">
+                Paperclip AI is not enabled on this workspace.
+              </p>
+            ) : null
           )}
           {(provider === "gateway" || provider === "local") && (
             <>
@@ -512,6 +518,7 @@ export function AiProviderSetup({
               type="submit"
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
+                (isPaperclipManaged && !paperclipAi?.enabled) ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
                 (!isPaperclipManaged && auth !== "none" && !apiKey.trim())
               }

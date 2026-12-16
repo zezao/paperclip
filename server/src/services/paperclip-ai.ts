@@ -3,11 +3,18 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { and, eq, ne } from "drizzle-orm";
-import { agents, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
-import type { PaperclipAiAvailability, PaperclipAiCatalogModel } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { agents, type Db } from "@paperclipai/db";
+import {
+  AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
+  aiConnectionMetadataSchema,
+  type AiConnectionBinding,
+  type PaperclipAiAvailability,
+  type PaperclipAiCatalogModel,
+} from "@paperclipai/shared";
+import { HttpError, unprocessable } from "../errors.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
 import { logger } from "../middleware/logger.js";
+import { aiConnectionService } from "./ai-connections.js";
 import { getCloudStackContext, type CloudInstanceEnv } from "./cloud-instance.js";
 import { onCloudRuntimeIdentityChange } from "./cloud-runtime-identity.js";
 import { buildCloudStackEd25519Headers, readJsonRecord } from "./cloud-stack-auth.js";
@@ -17,6 +24,9 @@ const CONFIG_TTL_MS = 60_000;
 const PROXY_REQUEST_TIMEOUT_MS = 180_000;
 const MAX_PROXY_REQUEST_BYTES = 16 * 1024 * 1024;
 const SIGNED_TOKEN_PREFIX = "pcai_v1.";
+const DEFAULT_PROXY_TOKEN_TTL_SECONDS = 3_600;
+const MAX_PROXY_TOKEN_TTL_SECONDS = 7_200;
+const PROXY_TOKEN_CLOCK_SKEW_SECONDS = 60;
 const DISALLOWED_GATEWAY_OVERRIDE_FIELDS = ["models", "route", "plugins", "transforms"] as const;
 
 export interface PaperclipAiConfig {
@@ -32,12 +42,17 @@ interface CachedConfig {
   fetchedAtMs: number;
 }
 
-interface SignedProxyTokenRecord {
+export interface SignedPaperclipAiProxyToken {
   companyId: string;
   agentId: string;
   connectionId: string;
   grantId: string;
   allowedModel: string;
+  responsibleUserId: string | null;
+  bindingMode: AiConnectionBinding["mode"];
+  issuedAtSec: number;
+  expiresAtSec: number;
+  jti: string;
 }
 
 export interface PreparedPaperclipAiRuntime {
@@ -52,6 +67,10 @@ export interface PaperclipAiControllerOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Short-lived proxy token lifetime in seconds (default 3600, capped at 7200). */
+  proxyTokenTtlSeconds?: number;
+  /** Optional hook for tests to supply custom DB access revalidation. */
+  revalidateAccess?: (db: Db, token: SignedPaperclipAiProxyToken) => Promise<void>;
 }
 
 function stripPaperclipModelPrefix(raw: string): string {
@@ -145,6 +164,11 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
   const fetchImpl = opts.fetchImpl ?? fetch;
   const now = opts.now ?? Date.now;
   const signingKey = deriveProxyTokenSigningKey(env);
+  const rawTtl = opts.proxyTokenTtlSeconds ?? DEFAULT_PROXY_TOKEN_TTL_SECONDS;
+  const proxyTokenTtlSeconds =
+    Number.isFinite(rawTtl) && rawTtl >= 1
+      ? Math.min(Math.floor(rawTtl), MAX_PROXY_TOKEN_TTL_SECONDS)
+      : DEFAULT_PROXY_TOKEN_TTL_SECONDS;
 
   let cached: CachedConfig | null = null;
   let inflightFetch: Promise<PaperclipAiConfig> | null = null;
@@ -155,14 +179,30 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
     });
   }
 
-  function signProxyToken(record: SignedProxyTokenRecord): string {
+  function signProxyToken(input: {
+    companyId: string;
+    agentId: string;
+    connectionId: string;
+    grantId: string;
+    allowedModel: string;
+    responsibleUserId: string | null;
+    bindingMode: AiConnectionBinding["mode"];
+  }): string {
+    const issuedAtSec = Math.floor(now() / 1000);
+    const expiresAtSec = issuedAtSec + proxyTokenTtlSeconds;
+    const jti = randomBytes(12).toString("base64url");
     const payloadB64 = Buffer.from(
       JSON.stringify({
-        c: record.companyId,
-        a: record.agentId,
-        conn: record.connectionId,
-        g: record.grantId,
-        m: record.allowedModel,
+        c: input.companyId,
+        a: input.agentId,
+        conn: input.connectionId,
+        g: input.grantId,
+        m: input.allowedModel,
+        u: input.responsibleUserId,
+        bm: input.bindingMode,
+        iat: issuedAtSec,
+        exp: expiresAtSec,
+        jti,
       }),
       "utf8",
     ).toString("base64url");
@@ -170,7 +210,7 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
     return `${SIGNED_TOKEN_PREFIX}${payloadB64}.${sigB64}`;
   }
 
-  function verifyProxyToken(presented: string): SignedProxyTokenRecord | null {
+  function verifyProxyToken(presented: string): SignedPaperclipAiProxyToken | null {
     if (!presented.startsWith(SIGNED_TOKEN_PREFIX)) return null;
     const rest = presented.slice(SIGNED_TOKEN_PREFIX.length);
     const dotIndex = rest.indexOf(".");
@@ -192,15 +232,115 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       const connectionId = typeof parsed.conn === "string" ? parsed.conn.trim() : "";
       const grantId = typeof parsed.g === "string" ? parsed.g.trim() : "";
       const allowedModel = typeof parsed.m === "string" ? parsed.m.trim() : "";
-      if (!companyId || !agentId || !connectionId || !grantId || !allowedModel) return null;
-      return { companyId, agentId, connectionId, grantId, allowedModel };
+      const responsibleUserId =
+        parsed.u === null
+          ? null
+          : typeof parsed.u === "string" && parsed.u.trim()
+            ? parsed.u.trim()
+            : undefined;
+      const bindingMode =
+        parsed.bm === "shared" || parsed.bm === "delegated" || parsed.bm === "responsible_user"
+          ? parsed.bm
+          : undefined;
+      const issuedAtSec = typeof parsed.iat === "number" && Number.isInteger(parsed.iat) ? parsed.iat : -1;
+      const expiresAtSec = typeof parsed.exp === "number" && Number.isInteger(parsed.exp) ? parsed.exp : -1;
+      const jti = typeof parsed.jti === "string" ? parsed.jti.trim() : "";
+      if (
+        !companyId ||
+        !agentId ||
+        !connectionId ||
+        !grantId ||
+        !allowedModel ||
+        responsibleUserId === undefined ||
+        !bindingMode ||
+        !jti ||
+        issuedAtSec <= 0 ||
+        expiresAtSec <= issuedAtSec ||
+        expiresAtSec - issuedAtSec > MAX_PROXY_TOKEN_TTL_SECONDS
+      ) {
+        return null;
+      }
+      const nowSec = Math.floor(now() / 1000);
+      if (issuedAtSec > nowSec + PROXY_TOKEN_CLOCK_SKEW_SECONDS || expiresAtSec <= nowSec) {
+        return null;
+      }
+      return {
+        companyId,
+        agentId,
+        connectionId,
+        grantId,
+        allowedModel,
+        responsibleUserId,
+        bindingMode,
+        issuedAtSec,
+        expiresAtSec,
+        jti,
+      };
     } catch {
       return null;
     }
   }
 
+  async function defaultRevalidateAccess(db: Db, tokenRecord: SignedPaperclipAiProxyToken): Promise<void> {
+    const [agentRow] = await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(
+        and(
+          eq(agents.id, tokenRecord.agentId),
+          eq(agents.companyId, tokenRecord.companyId),
+          ne(agents.status, "terminated"),
+        ),
+      )
+      .limit(1);
+    if (!agentRow) {
+      throw new HttpError(401, "Paperclip AI agent is no longer active", {
+        code: "paperclip_ai_connection_revoked",
+      });
+    }
+
+    const binding: AiConnectionBinding =
+      tokenRecord.bindingMode === "responsible_user"
+        ? {
+            provider: "paperclip",
+            method: "api_key",
+            mode: "responsible_user",
+          }
+        : {
+            provider: "paperclip",
+            method: "api_key",
+            mode: tokenRecord.bindingMode,
+            connectionId: tokenRecord.connectionId,
+            grantId: tokenRecord.grantId,
+          };
+
+    const selection = await aiConnectionService(db).select({
+      companyId: tokenRecord.companyId,
+      userId: tokenRecord.responsibleUserId,
+      agentId: tokenRecord.agentId,
+      adapterType: "opencode_local",
+      model: `paperclip/${tokenRecord.allowedModel}`,
+      binding,
+    });
+
+    const metadata = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai);
+    if (
+      selection.connection.id !== tokenRecord.connectionId ||
+      selection.grant.id !== tokenRecord.grantId ||
+      !metadata.success ||
+      metadata.data.provider !== "paperclip" ||
+      metadata.data.routing?.kind !== "paperclip"
+    ) {
+      throw new HttpError(401, "Paperclip AI connection is no longer valid", {
+        code: "paperclip_ai_connection_revoked",
+      });
+    }
+  }
+
+  const revalidateAccess = opts.revalidateAccess ?? defaultRevalidateAccess;
+
   async function isFeatureEnabled(db: Db): Promise<boolean> {
-    const experimental = await instanceSettingsService(db).getExperimental();
+    const experimental = await instanceSettingsService(db, { runtimeEnv: env }).getExperimental();
     return experimental.enablePaperclipAi === true;
   }
 
@@ -321,6 +461,8 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       agentId: string;
       connectionId: string;
       grantId: string;
+      responsibleUserId: string | null;
+      bindingMode: AiConnectionBinding["mode"];
       model?: string;
     },
   ): Promise<PreparedPaperclipAiRuntime> {
@@ -354,6 +496,8 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
       connectionId: input.connectionId,
       grantId: input.grantId,
       allowedModel: requestedLogical,
+      responsibleUserId: input.responsibleUserId,
+      bindingMode: input.bindingMode,
     });
 
     return {
@@ -395,55 +539,32 @@ export function createPaperclipAiController(opts: PaperclipAiControllerOptions =
         return;
       }
 
-      const [[connectionGrantRow], [agentRow]] = await Promise.all([
-        db
-          .select({
-            connectionEnabled: toolConnections.enabled,
-            connectionStatus: toolConnections.status,
-            grantStatus: connectionGrants.status,
-          })
-          .from(toolConnections)
-          .innerJoin(
-            connectionGrants,
-            and(
-              eq(connectionGrants.companyId, toolConnections.companyId),
-              eq(connectionGrants.connectionId, toolConnections.id),
-            ),
-          )
-          .where(
-            and(
-              eq(toolConnections.companyId, tokenRecord.companyId),
-              eq(toolConnections.id, tokenRecord.connectionId),
-              eq(connectionGrants.id, tokenRecord.grantId),
-              eq(toolConnections.connectionPurpose, "ai"),
-            ),
-          )
-          .limit(1),
-        db
-          .select({ id: agents.id })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.id, tokenRecord.agentId),
-              eq(agents.companyId, tokenRecord.companyId),
-              ne(agents.status, "terminated"),
-            ),
-          )
-          .limit(1),
-      ]);
-
-      if (
-        !connectionGrantRow ||
-        !connectionGrantRow.connectionEnabled ||
-        connectionGrantRow.connectionStatus !== "active" ||
-        connectionGrantRow.grantStatus !== "active" ||
-        !agentRow
-      ) {
+      try {
+        await revalidateAccess(db, tokenRecord);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          const code = (err.details as { code?: unknown } | undefined)?.code;
+          if (code === AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE) {
+            writeProxyJsonError(res, 403, AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE, err.message);
+            return;
+          }
+          writeProxyJsonError(
+            res,
+            err.status === 403 ? 403 : 401,
+            "paperclip_ai_connection_revoked",
+            "Paperclip AI connection, grant, installation, or agent access is no longer active",
+          );
+          return;
+        }
+        logger.warn(
+          { err, companyId: tokenRecord.companyId, agentId: tokenRecord.agentId },
+          "Paperclip AI proxy access revalidation failed; failing closed",
+        );
         writeProxyJsonError(
           res,
-          401,
-          "paperclip_ai_connection_revoked",
-          "Paperclip AI connection or agent is no longer active",
+          503,
+          "paperclip_ai_revalidation_unavailable",
+          "Unable to verify Paperclip AI access",
         );
         return;
       }

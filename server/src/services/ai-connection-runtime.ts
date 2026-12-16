@@ -385,6 +385,8 @@ export async function prepareManagedAiRuntime(
           agentId: input.agentId,
           connectionId: selection.connection.id,
           grantId: selection.grant.id,
+          responsibleUserId: input.responsibleUserId,
+          bindingMode: selection.attribution.mode,
           model: typeof input.config.model === "string" ? input.config.model : undefined,
         })
       : undefined;
