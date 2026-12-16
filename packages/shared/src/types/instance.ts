@@ -142,6 +142,11 @@ export interface InstanceExperimentalSettings {
    * then prompts to connect their own subscription when exhausted.
    */
   enableCloudTrialInference: boolean;
+  /**
+   * Managed Paperclip AI connection backed by a deployment-configured Cloud
+   * inference gateway. Off by default and hidden on self-hosted installations.
+   */
+  enablePaperclipAi: boolean;
   autoRestartDevServerWhenIdle: boolean;
   enableWorkspaceBranchReconcileForward: boolean;
   enableWorkspaceDirtyQuarantineRepair: boolean;

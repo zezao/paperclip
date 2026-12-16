@@ -465,6 +465,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enablePaperclipAi: {
+    title: "Paperclip AI",
+    description:
+      "Exposes a deployment-configured Paperclip-managed AI connection backed by Paperclip Cloud's provider-agnostic inference gateway.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
 };
 
 export const INSTANCE_FEATURE_KEYS = Object.keys(INSTANCE_FEATURE_CATALOG).sort() as InstanceFeatureKey[];

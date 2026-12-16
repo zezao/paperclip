@@ -70,7 +70,12 @@ const providers = [
     advanced: true,
   },
 ] as const;
-type ProviderChoice = (typeof providers)[number]["id"] | "github";
+const paperclipProviderOption = {
+  id: "paperclip",
+  name: "Paperclip",
+  description: "Managed AI models hosted by Paperclip Cloud",
+} as const;
+type ProviderChoice = (typeof providers)[number]["id"] | "github" | "paperclip";
 
 export function AiProviderSetup({
   companyId,
@@ -148,29 +153,35 @@ export function AiProviderSetup({
     queryFn: () => agentsApi.list(companyId),
   });
   const agentsView = useQueryView(agents);
-  const label = providerLabel ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const paperclipAi = accounts.data?.paperclipAi;
+  const isPaperclipManaged = provider === "paperclip";
+  const label = providerLabel ?? (provider === "paperclip" ? paperclipProviderOption.name : providers.find((p) => p.id === provider)?.name) ?? (provider === "github" ? "GitHub Copilot" : "provider");
+  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "bedrock", "gateway", "local", "paperclip"].includes(provider ?? "");
   const nativeProvider: AiProvider =
-    provider === "bedrock"
-      ? "anthropic"
-      : provider === "gateway" || provider === "local"
-        ? protocol === "messages"
-          ? "anthropic"
-          : "openai"
-        : (provider ?? "openai");
+    provider === "paperclip"
+      ? "paperclip"
+      : provider === "bedrock"
+        ? "anthropic"
+        : provider === "gateway" || provider === "local"
+          ? protocol === "messages"
+            ? "anthropic"
+            : "openai"
+          : (provider ?? "openai");
   const name =
     reconnect?.name ??
-    `${ownership === "personal" ? "My" : "Company"} ${
-      provider === "gateway" && baseUrl
-        ? (() => {
-            try {
-              return new URL(baseUrl).hostname;
-            } catch {
-              return label;
-            }
-          })()
-        : label
-    }`;
+    (provider === "paperclip"
+      ? "Paperclip AI"
+      : `${ownership === "personal" ? "My" : "Company"} ${
+          provider === "gateway" && baseUrl
+            ? (() => {
+                try {
+                  return new URL(baseUrl).hostname;
+                } catch {
+                  return label;
+                }
+              })()
+            : label
+        }`);
   const complete = (result: {
     connectionId: string;
     grantId: string;
@@ -189,21 +200,28 @@ export function AiProviderSetup({
     mutationFn: () => {
       const routing =
         reconnect?.routing ??
-        aiProviderRoutingSchema.parse({
-          kind: provider,
-          protocol: provider === "bedrock" ? "bedrock" : protocol,
-          auth: provider === "openrouter" ? "bearer" : auth,
-          ...(provider === "bedrock"
-            ? { region }
-            : provider === "gateway" || provider === "local"
-              ? { baseUrl }
-              : {}),
-          models: models
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean)
-            .map((id) => ({ id })),
-        });
+        (provider === "paperclip"
+          ? aiProviderRoutingSchema.parse({
+              kind: "paperclip",
+              protocol: "chat",
+              auth: "bearer",
+              models: [],
+            })
+          : aiProviderRoutingSchema.parse({
+              kind: provider,
+              protocol: provider === "bedrock" ? "bedrock" : protocol,
+              auth: provider === "openrouter" ? "bearer" : auth,
+              ...(provider === "bedrock"
+                ? { region }
+                : provider === "gateway" || provider === "local"
+                  ? { baseUrl }
+                  : {}),
+              models: models
+                .split(",")
+                .map((id) => id.trim())
+                .filter(Boolean)
+                .map((id) => ({ id })),
+            }));
       return aiConnectionsApi.create(
         companyId,
         createAiConnectionSchema.parse({
@@ -215,7 +233,7 @@ export function AiProviderSetup({
           agentIds: [...agentIds],
           connectionId: reconnect?.id,
           routing,
-          ...(auth !== "none" ? { apiKey } : {}),
+          ...(provider !== "paperclip" && auth !== "none" ? { apiKey } : {}),
         }),
       );
     },
@@ -232,14 +250,19 @@ export function AiProviderSetup({
     save.reset();
   }
   function choices(advancedFilter?: boolean) {
-    const options = providers
-      .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
+    const visibleProviders = [
+      ...(paperclipAi?.enabled && advancedFilter !== true ? [paperclipProviderOption] : []),
+      ...providers.filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter),
+    ];
+    const options = visibleProviders
       .map(p => ({
         ...p,
         icon: p.id === "gateway" || p.id === "local" ? (
           <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
             {p.id === "gateway" ? <Network className="size-5" /> : <Monitor className="size-5" />}
           </span>
+        ) : p.id === "paperclip" ? (
+          <AppLogo name={p.name} brandKey="paperclip" logoUrl="/favicon.svg" />
         ) : <AppLogo name={p.name} brandKey={aiConnectionCatalogSlug(p.id)} />,
       }));
     if (providerGrid) return (
@@ -270,7 +293,7 @@ export function AiProviderSetup({
     <ConnectionAccessDefaults
       flat={providerGrid}
       companyId={companyId}
-      extra={advanced ? modelSettings : undefined}
+      extra={advanced && !isPaperclipManaged ? modelSettings : undefined}
       agents={agents.data ?? []}
       sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
@@ -346,7 +369,20 @@ export function AiProviderSetup({
             save.mutate();
           }}
         >
-          {providerGrid && provider && <AccountProviderTiles source={{ id: provider, label, icon: provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider)} /> }} mode={provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
+          {providerGrid && provider && <AccountProviderTiles source={{ id: provider, label, icon: provider === "gateway" ? <Network /> : provider === "local" ? <Monitor /> : <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider)} logoUrl={provider === "paperclip" ? "/favicon.svg" : undefined} /> }} mode={provider === "gateway" || provider === "local" ? "advanced" : "api"} onOtherModels={cancel} />}
+          {isPaperclipManaged && (
+            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-4 text-sm">
+              <p className="font-medium">Managed by Paperclip Cloud</p>
+              <p className="text-xs text-muted-foreground">
+                No API key or card needed. Shared by this company and routed through Paperclip Cloud’s configured provider catalog.
+              </p>
+              {paperclipAi?.models && paperclipAi.models.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  Available models: {paperclipAi.models.map((m) => m.label).join(", ")}
+                </p>
+              )}
+            </div>
+          )}
           {(provider === "gateway" || provider === "local") && (
             <>
               <label className="block space-y-2 text-xs text-muted-foreground">
@@ -403,7 +439,7 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {provider !== "openrouter" && (
+          {provider !== "openrouter" && !isPaperclipManaged && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -435,7 +471,7 @@ export function AiProviderSetup({
             </label>
           )}
           {
-            auth !== "none" && (
+            !isPaperclipManaged && auth !== "none" && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API key
                 <Input
@@ -448,11 +484,13 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
-          <p className="text-xs text-muted-foreground">
-            Test the connection with your chosen model in the agent’s execution
-            environment after connecting.
-          </p>
+          {reconnect && !isPaperclipManaged && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {!isPaperclipManaged && (
+            <p className="text-xs text-muted-foreground">
+              Test the connection with your chosen model in the agent’s execution
+              environment after connecting.
+            </p>
+          )}
           {save.error && (
             <p role="alert" className="text-sm text-destructive">
               {save.error instanceof Error && save.error.name === "ZodError"
@@ -475,7 +513,7 @@ export function AiProviderSetup({
               disabled={
                 save.isPending || accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
                 (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0) ||
-                (auth !== "none" && !apiKey.trim())
+                (!isPaperclipManaged && auth !== "none" && !apiKey.trim())
               }
             >
               {save.isPending

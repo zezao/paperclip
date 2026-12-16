@@ -95,6 +95,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableSimplifiedEnglishInteractions: z.boolean().default(false),
   enableFirstTaskPlanProposal: z.boolean().default(false),
   enableCloudTrialInference: z.boolean().default(false),
+  enablePaperclipAi: z.boolean().default(false),
   autoRestartDevServerWhenIdle: z.boolean().default(false),
   enableWorkspaceBranchReconcileForward: z.boolean().default(true),
   enableWorkspaceDirtyQuarantineRepair: z.boolean().default(true),

@@ -530,7 +530,13 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
+    const provider =
+      metadata.success &&
+      metadata.data.method === "api_key" &&
+      metadata.data.provider !== "paperclip" &&
+      metadata.data.routing?.kind !== "paperclip"
+        ? metadata.data.provider
+        : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
       method: metadata.data!.method,

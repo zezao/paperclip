@@ -33,7 +33,7 @@ function isPrivateNetworkHost(hostname: string): boolean {
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
-    kind: z.enum(["openrouter", "bedrock", "gateway", "local"]),
+    kind: z.enum(["openrouter", "bedrock", "gateway", "local", "paperclip"]),
     protocol: z.enum(["responses", "messages", "chat", "bedrock"]),
     baseUrl: z.string().trim().max(2048).optional(),
     auth: z
@@ -79,6 +79,11 @@ export const aiProviderRoutingSchema = z
       (route.baseUrl || route.auth !== "bearer")
     )
       invalid("OpenRouter uses its official endpoint and an API key.");
+    if (
+      route.kind === "paperclip" &&
+      (route.protocol !== "chat" || route.baseUrl || route.region || route.auth !== "bearer")
+    )
+      invalid("Paperclip AI uses managed Chat Completions routing.");
     if (route.auth === "api_key" && route.protocol !== "messages")
       invalid("API-key header authentication requires Anthropic Messages.");
     if (route.kind === "gateway" || route.kind === "local") {
@@ -137,6 +142,7 @@ export function isAiRoutingCompatible(
   harness: string,
 ): boolean {
   if (route.kind === "bedrock") return harness === "claude_local";
+  if (route.kind === "paperclip") return harness === "opencode_local";
   if (route.kind === "openrouter")
     return [
       "claude_local",
@@ -170,6 +176,7 @@ export function aiRoutingModel(
 
 /** Catalog identity is derived from routing, including accounts saved before these rows existed. */
 export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProviderRouting, "kind" | "protocol">): string {
+  if (provider === "paperclip" || routing?.kind === "paperclip") return "paperclip";
   if (routing?.kind === "gateway") {
     return routing.protocol === "messages" ? "messages-api"
       : routing.protocol === "chat" ? "chat-completions-api" : "responses-api";

@@ -18,6 +18,7 @@ import {
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { getDefaultPaperclipAiController } from "./paperclip-ai.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
 import { secretService } from "./secrets.js";
@@ -308,8 +309,9 @@ export async function prepareManagedAiRuntime(
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
+    const isPaperclipManaged = routing?.kind === "paperclip";
     const noAuth = routing?.auth === "none";
-    if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    if (!noAuth && !isPaperclipManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
@@ -377,7 +379,19 @@ export async function prepareManagedAiRuntime(
           .for("share")
       )[0];
     };
+    const preparedPaperclipAi = isPaperclipManaged
+      ? await getDefaultPaperclipAiController().prepareRuntime(db, {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          connectionId: selection.connection.id,
+          grantId: selection.grant.id,
+          model: typeof input.config.model === "string" ? input.config.model : undefined,
+        })
+      : undefined;
     const { value, freshness } = await (async () => {
+      if (preparedPaperclipAi) {
+        return { value: preparedPaperclipAi.token, freshness: undefined };
+      }
       if (noAuth) {
         if (checkResponsibleDefault) {
           const [currentDefault] = await db
@@ -488,7 +502,13 @@ export async function prepareManagedAiRuntime(
       }), { mode: 0o600 });
       if (antigravitySubscription) await writeFile(authFile, originalCredential, { mode: 0o600 });
     }
-    const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
+    const effectiveRouting = preparedPaperclipAi && routing
+      ? { ...routing, baseUrl: preparedPaperclipAi.proxyUrl }
+      : routing;
+    const effectiveModel = preparedPaperclipAi
+      ? preparedPaperclipAi.routedModel
+      : (typeof input.config.model === "string" ? input.config.model : "");
+    const projected = effectiveRouting ? managedProviderRouting(effectiveRouting, harness, value, effectiveModel) : undefined;
     if (projected) {
       const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
@@ -518,7 +538,7 @@ export async function prepareManagedAiRuntime(
       .digest("hex")
       .slice(0, 16);
     const identity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${generation}`;
-    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
+    const sessionIdentity = `${selection.grant.id}:${input.responsibleUserId ?? "shared"}:${noAuth ? "no-auth" : isPaperclipManaged ? `paperclip-ai:${selection.connection.id}` : `${credentialRef!.secretId}:${freshness!.epoch}`}`;
     let homeRemoved = false;
     let ownsGoogleRecovery = false;
     let removalOnly = false;

@@ -65,6 +65,7 @@ export async function validateAiApiKey(
   request: typeof fetch = fetch,
 ) {
   if (provider === "github") throw unprocessable("Copilot requires verification in the selected execution environment.", { code: "copilot_environment_required" });
+  if (provider === "paperclip") throw unprocessable("Paperclip AI uses managed credentials and does not accept an API key.", { code: "paperclip_ai_managed" });
   const endpoints = {
     anthropic: "https://api.anthropic.com/v1/models?limit=1",
     openai: "https://api.openai.com/v1/models",

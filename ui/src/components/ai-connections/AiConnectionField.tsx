@@ -110,7 +110,7 @@ export function AiConnectionField({
 }) {
   const multiProviderHarness = adapterType === "pi_local" || adapterType === "opencode_local";
   const supportedMultiProviders = adapterType === "opencode_local"
-    ? ["anthropic", "openai", "google", "openrouter", "xai"]
+    ? ["anthropic", "openai", "google", "openrouter", "xai", "paperclip"]
     : ["anthropic", "openai", "google", "openrouter"];
   const modelProvider = multiProviderHarness ? model?.split("/")[0] : undefined;
   const provider = multiProviderHarness && supportedMultiProviders.includes(modelProvider ?? "")

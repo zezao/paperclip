@@ -38,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { getDefaultPaperclipAiController } from "../services/paperclip-ai.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
@@ -251,17 +252,36 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
       operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
     }, { mutation: false, readContext: context })).allowed : undefined;
-    const connections = accounts.map(account => ({
-      ...account,
-      ...(personalDefaultCapability === undefined ? {} : {
-        canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
-      }),
-    }));
+    const paperclipAi = await getDefaultPaperclipAiController().getAvailability(db);
+    const connections = accounts.map(account => {
+      const enriched = account.routing?.kind === "paperclip"
+        ? {
+            ...account,
+            routing: {
+              ...account.routing,
+              models: paperclipAi.models.map((m) => ({ id: m.id, label: m.label })),
+            },
+            ...(!paperclipAi.enabled
+              ? {
+                  status: "needs_attention" as const,
+                  unavailableReason: "Paperclip AI is not enabled on this workspace.",
+                }
+              : {}),
+          }
+        : account;
+      return {
+        ...enriched,
+        ...(personalDefaultCapability === undefined ? {} : {
+          canSetDefault: personalDefaultCapability && enriched.ownership === "personal" && enriched.ownerUserId === currentUserId && !enriched.routing,
+        }),
+      };
+    });
     res.json({
       currentUserId,
       pools: await filterConnectionManagementRows(db, req, "connections:read", await pools.selectable(companyId, currentUserId), pool => ({ connectionId: pool.id })),
       canManageConnections: await canManageAiConnections(db, req, companyId),
       connections,
+      paperclipAi,
     } satisfies AiConnectionList);
   });
   router.get(
@@ -356,7 +376,14 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         routing: input.routing,
       });
       const attemptStartedAt = new Date();
-      if (input.provider === "github") {
+      if (input.routing?.kind === "paperclip") {
+        const paperclipAiConfig = await getDefaultPaperclipAiController().getConfig(db, { forceRefresh: true });
+        if (!paperclipAiConfig.enabled) {
+          throw unprocessable("Paperclip AI is not enabled on this workspace.", {
+            code: "paperclip_ai_disabled",
+          });
+        }
+      } else if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
       } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);

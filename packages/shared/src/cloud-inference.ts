@@ -248,6 +248,13 @@ export function defaultMigrationTargetForProvider(
         model: "gpt-5.6-luna",
       };
       break;
+    case "paperclip":
+      base = {
+        adapterType: "paperclip_runner",
+        runnerProvider: "opencode",
+        model: "paperclip/default",
+      };
+      break;
   }
 
   const merged: CloudTrialMigrationTarget = {

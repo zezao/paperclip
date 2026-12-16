@@ -154,6 +154,7 @@ describe("instance settings service", () => {
       enableExternalObjects: false,
       enableSmokeLab: false,
       enableCloudTrialInference: false,
+      enablePaperclipAi: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
       enableBuiltInAgents: true,

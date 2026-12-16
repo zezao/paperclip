@@ -25,6 +25,10 @@ export const AI_PROVIDERS: Record<
     subscriptionName: "Grok subscription",
     logo: "/brands/adapters/grok.svg",
   },
+  paperclip: {
+    name: "Paperclip",
+    logo: "/favicon.svg",
+  },
 };
 
 export type AiConnectionSummary = Omit<AiManagedConnectionSummary, "isDefault"> & { isDefault?: boolean };
@@ -61,6 +65,7 @@ export function defaultAiConnectionName(ownerName: string | undefined, provider:
 }
 
 export function aiMethodLabel(provider: AiProvider, method: AiAuthMethod) {
+  if (provider === "paperclip") return "Paperclip Cloud";
   return method === "subscription"
     ? (AI_PROVIDERS[provider].subscriptionName ?? "Subscription unavailable")
     : provider === "github" ? "Personal access token" : "API key";

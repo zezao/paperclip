@@ -34,6 +34,7 @@ export const AI_PROVIDERS = [
   "xai",
   "github",
   "google",
+  "paperclip",
 ] as const;
 export const aiProviderSchema = z.enum(AI_PROVIDERS);
 export const aiAuthMethodSchema = z.enum(["subscription", "api_key"]);
@@ -147,6 +148,12 @@ export const AI_CONNECTION_CAPABILITIES: Record<
       api_key: { adapters: ["grok_local", "opencode_local"], envKey: "XAI_API_KEY" },
     },
   },
+  paperclip: {
+    name: "Paperclip",
+    methods: {
+      api_key: { adapters: ["opencode_local"], envKey: "PAPERCLIP_AI_PROVIDER_KEY" },
+    },
+  },
 };
 export function isAiConnectionCompatible(
   requirement: AiConnectionMetadata | AiConnectionBinding,
@@ -162,6 +169,7 @@ export function isAiConnectionCompatible(
     && (requirement.method === "api_key" || requirement.method === "subscription")
     && !("routing" in requirement && requirement.routing);
   if ("routing" in requirement && requirement.routing) return requirement.method === "api_key" && isAiRoutingCompatible(requirement.routing, adapterType);
+  if (requirement.provider === "paperclip") return requirement.method === "api_key" && adapterType === "opencode_local";
   // A fixed binding contains identity only. The service checks authoritative
   // connection metadata before resolving credentials or running the harness.
   if (adapterType === "pi_local") return (requirement.method === "api_key" || ("mode" in requirement && requirement.mode === "responsible_user"))
@@ -232,11 +240,22 @@ export interface AiConnectionAccountIdentity {
   errorCode?: "unsupported" | "connection_unavailable" | "authentication_required" | "permission_denied" | "rate_limited" | "provider_unavailable" | "invalid_response";
   message?: string;
 }
+export interface PaperclipAiCatalogModel {
+  id: string;
+  label: string;
+  protocols: readonly ("chat")[];
+}
+export interface PaperclipAiAvailability {
+  enabled: boolean;
+  defaultModel?: string;
+  models: readonly PaperclipAiCatalogModel[];
+}
 export interface AiConnectionList {
   currentUserId: string;
   pools?: import("./ai-connection-router.js").AiConnectionPool[];
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
+  paperclipAi?: PaperclipAiAvailability;
 }
 export const updateAiConnectionSettingsSchema = z
   .object({
@@ -262,11 +281,15 @@ export const createAiConnectionSchema = z
   .superRefine((v, ctx) => {
     if (!AI_CONNECTION_CAPABILITIES[v.provider].methods[v.method])
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
-    if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
+    if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic") || (v.routing.kind === "paperclip" && v.provider !== "paperclip")))
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
+    if (v.provider === "paperclip" && v.routing?.kind !== "paperclip") {
+      ctx.addIssue({ code: "custom", message: "Paperclip AI requires managed Paperclip routing." });
+      return;
+    }
     if (v.routing && ["gateway", "local"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
-    if (v.routing?.auth === "none") {
+    if (v.routing?.auth === "none" || v.routing?.kind === "paperclip") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
       return;
     }
