@@ -169,7 +169,11 @@ export function isAiConnectionCompatible(
     && (requirement.method === "api_key" || requirement.method === "subscription")
     && !("routing" in requirement && requirement.routing);
   if ("routing" in requirement && requirement.routing) return requirement.method === "api_key" && isAiRoutingCompatible(requirement.routing, adapterType);
-  if (requirement.provider === "paperclip") return requirement.method === "api_key" && adapterType === "opencode_local";
+  if (requirement.provider === "paperclip") {
+    if (requirement.method !== "api_key" || adapterType !== "opencode_local") return false;
+    if ("mode" in requirement && requirement.mode !== "responsible_user") return true;
+    return typeof model === "string" && model.startsWith("paperclip/");
+  }
   // A fixed binding contains identity only. The service checks authoritative
   // connection metadata before resolving credentials or running the harness.
   if (adapterType === "pi_local") return (requirement.method === "api_key" || ("mode" in requirement && requirement.mode === "responsible_user"))

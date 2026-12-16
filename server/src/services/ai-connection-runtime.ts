@@ -18,7 +18,6 @@ import {
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
-import { getDefaultPaperclipAiController } from "./paperclip-ai.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
 import { secretService } from "./secrets.js";
@@ -381,7 +380,7 @@ export async function prepareManagedAiRuntime(
       )[0];
     };
     const preparedPaperclipAi = isPaperclipManaged
-      ? await getDefaultPaperclipAiController().prepareRuntime(db, {
+      ? await (await import("./paperclip-ai.js")).getDefaultPaperclipAiController().prepareRuntime(db, {
           companyId: input.companyId,
           agentId: input.agentId,
           connectionId: selection.connection.id,
